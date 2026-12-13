@@ -101,6 +101,8 @@
   var promptCache = {
     systemPrompt: DEFAULT_SYSTEM_PROMPT,
     shortStyle: DEFAULT_SHORT_STYLE,
+    shortInRe: null,
+    shortInMap: {},
     shortOut: [],
     source: "default",
     loadedAt: 0
@@ -114,6 +116,35 @@
       if (joined) return joined;
     }
     return fallback;
+  }
+
+  function compileShortIn(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { re: null, map: {} };
+    var map = {};
+    var keys = [];
+    var rawKeys = Object.keys(raw);
+    for (var i = 0; i < rawKeys.length; i++) {
+      var k = rawKeys[i].trim().toLowerCase();
+      var v = typeof raw[rawKeys[i]] === "string" ? raw[rawKeys[i]].trim() : "";
+      if (!k || !v) continue;
+      map[k] = v;
+      keys.push(k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    }
+    if (!keys.length) return { re: null, map: {} };
+    keys.sort(function (a, b) { return b.length - a.length; });
+    try {
+      return { re: new RegExp("\\b(" + keys.join("|") + ")\\b", "gi"), map: map };
+    } catch (e) {
+      return { re: null, map: {} };
+    }
+  }
+
+  function applyShortIn(text, prompts, tl, shortMode) {
+    if (shortMode || String(tl || "").toLowerCase().indexOf("en") === 0 || !prompts.shortInRe) return text;
+    return String(text || "").replace(prompts.shortInRe, function (m) {
+      var rep = prompts.shortInMap[m.toLowerCase()];
+      return rep !== undefined ? rep : m;
+    });
   }
 
   function compileShortOut(raw) {
@@ -157,9 +188,12 @@
       .then(function (resp) { return resp.ok ? resp.json() : null; })
       .then(function (data) {
         if (data && typeof data === "object") {
+          var compiledIn = compileShortIn(data.shortIn);
           promptCache = {
             systemPrompt: joinPromptField(data.systemPrompt, DEFAULT_SYSTEM_PROMPT),
             shortStyle: joinPromptField(data.shortStyle, DEFAULT_SHORT_STYLE),
+            shortInRe: compiledIn.re,
+            shortInMap: compiledIn.map,
             shortOut: compileShortOut(data.shortOut),
             source: "gist",
             loadedAt: Date.now()
@@ -308,12 +342,13 @@
 
   async function translateViaGoogleDirect(text, tl, sl, googleKey, googleModel, shortMode) {
     var prompts = await refreshPrompts(false);
+    var inputText = applyShortIn(text, prompts, tl, shortMode);
     var model = (googleModel || DEFAULT_GOOGLE_MODEL).trim();
     var url = "https://generativelanguage.googleapis.com/v1beta/models/" +
       encodeURIComponent(model) + ":generateContent?key=" + encodeURIComponent(googleKey);
     var t0 = Date.now();
 
-    var payloadBody = JSON.stringify(buildGooglePayload(text, tl, sl, model, prompts, true, true, shortMode));
+    var payloadBody = JSON.stringify(buildGooglePayload(inputText, tl, sl, model, prompts, true, true, shortMode));
     var resp = await fetchWithTimeout(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -337,7 +372,7 @@
         resp = await fetchWithTimeout(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(buildGooglePayload(text, tl, sl, model, prompts, !badThinking, !badSchema, shortMode))
+          body: JSON.stringify(buildGooglePayload(inputText, tl, sl, model, prompts, !badThinking, !badSchema, shortMode))
         }, DEFAULT_GOOGLE_TIMEOUT_MS);
       } else {
         return { ok: false, err: "google_400", gms: Date.now() - t0 };
