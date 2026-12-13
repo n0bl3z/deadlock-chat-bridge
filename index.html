@@ -133,15 +133,18 @@
     });
   }
 
-  function buildUserPrompt(text, tl, sl) {
+  function buildUserPrompt(text, tl, sl, shortMode) {
     return (
       "Target language: " + tl +
       (sl && sl !== "auto" ? "\nSource language hint: " + sl : "") +
+      (shortMode
+        ? '\nStyle: ULTRA-SHORT in-game MOBA callout (like a player typing fast mid-fight). Drop filler words and articles, lowercase, no trailing period, use natural gamer shorthand (u, ur, r, rn, omw, pls, mb, thx, idk, nvm, ult, cd, hp, dmg, def, jg, boss, mid). Examples: "пошлите заберем босса" -> "go boss" or "do boss"; "ты где, помоги мне" -> "where u at, help"; "у меня ульт через 10 секунд" -> "ult in 10s".'
+        : "") +
       "\nMessage:\n" + text
     );
   }
 
-  function buildGooglePayload(text, tl, sl, model, useThinkingZero, useSchema) {
+  function buildGooglePayload(text, tl, sl, model, useThinkingZero, useSchema, shortMode) {
     var genCfg = {
       temperature: 0.1,
       maxOutputTokens: 256
@@ -172,7 +175,7 @@
     }
     return {
       systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-      contents: [{ role: "user", parts: [{ text: buildUserPrompt(text, tl, sl) }] }],
+      contents: [{ role: "user", parts: [{ text: buildUserPrompt(text, tl, sl, shortMode) }] }],
       generationConfig: genCfg,
       safetySettings: SAFETY_SETTINGS
     };
@@ -216,17 +219,27 @@
     }
   }
 
-  async function translateViaGoogleDirect(text, tl, sl, googleKey, googleModel) {
+  async function translateViaGoogleDirect(text, tl, sl, googleKey, googleModel, shortMode) {
     var model = (googleModel || DEFAULT_GOOGLE_MODEL).trim();
     var url = "https://generativelanguage.googleapis.com/v1beta/models/" +
       encodeURIComponent(model) + ":generateContent?key=" + encodeURIComponent(googleKey);
     var t0 = Date.now();
 
+    var payloadBody = JSON.stringify(buildGooglePayload(text, tl, sl, model, true, true, shortMode));
     var resp = await fetchWithTimeout(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(buildGooglePayload(text, tl, sl, model, true, true))
+      body: payloadBody
     }, DEFAULT_GOOGLE_TIMEOUT_MS);
+
+    if (resp.status === 502 || resp.status === 503 || resp.status === 504) {
+      await new Promise(function (r) { setTimeout(r, 350); });
+      resp = await fetchWithTimeout(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: payloadBody
+      }, DEFAULT_GOOGLE_TIMEOUT_MS);
+    }
 
     if (resp.status === 400) {
       var errText = await resp.text();
@@ -236,7 +249,7 @@
         resp = await fetchWithTimeout(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(buildGooglePayload(text, tl, sl, model, !badThinking, !badSchema))
+          body: JSON.stringify(buildGooglePayload(text, tl, sl, model, !badThinking, !badSchema, shortMode))
         }, DEFAULT_GOOGLE_TIMEOUT_MS);
       } else {
         return { ok: false, err: "google_400", gms: Date.now() - t0 };
@@ -263,7 +276,7 @@
     return "";
   }
 
-  async function translateViaWorker(text, tl, sl, model, token, workerUrl, timeoutMs) {
+  async function translateViaWorker(text, tl, sl, model, token, workerUrl, timeoutMs, shortMode) {
     var endpoint = resolveWorkerEndpoint(workerUrl);
     if (!endpoint) return { ok: false, err: "no_worker_url", network: true };
 
@@ -271,10 +284,12 @@
     if (token) headers["X-Bridge-Token"] = token;
 
     try {
+      var bodyObj = { t: text, tl: tl || "en", sl: sl || "auto", m: model || "" };
+      if (shortMode) bodyObj.sh = 1;
       var resp = await fetchWithTimeout(endpoint, {
         method: "POST",
         headers: headers,
-        body: JSON.stringify({ t: text, tl: tl || "en", sl: sl || "auto", m: model || "" })
+        body: JSON.stringify(bodyObj)
       }, timeoutMs);
 
       try {
@@ -300,13 +315,14 @@
     var googleModel = opts.gm || DEFAULT_GOOGLE_MODEL;
     var workerUrl = opts.wu || "";
     var timeoutMs = Number(opts.wt) > 0 ? Number(opts.wt) : DEFAULT_WORKER_TIMEOUT_MS;
+    var shortMode = Boolean(opts.sh);
     var nowMs = Date.now();
 
     var skipCf = Boolean(googleKey) && nowMs < cfDownUntil;
     var cfRes = null;
 
     if (!skipCf) {
-      cfRes = await translateViaWorker(text, tl, sl, model, token, workerUrl, timeoutMs);
+      cfRes = await translateViaWorker(text, tl, sl, model, token, workerUrl, timeoutMs, shortMode);
       if (cfRes && cfRes.ok) {
         cfDownUntil = 0;
         return cfRes;
@@ -318,7 +334,7 @@
 
     if (googleKey) {
       try {
-        var gRes = await translateViaGoogleDirect(text, tl, sl, googleKey, googleModel);
+        var gRes = await translateViaGoogleDirect(text, tl, sl, googleKey, googleModel, shortMode);
         if (gRes && gRes.ok) return gRes;
         return gRes || cfRes || { ok: false, err: "google_failed" };
       } catch (e) {
