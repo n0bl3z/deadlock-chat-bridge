@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Chat Decoder AI Bridge</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #12141a; color: #d8dee9; padding: 20px; max-width: 680px; margin: 0 auto; }
+  code { background: #1e222d; padding: 2px 6px; border-radius: 4px; }
+  .box { background: #1a1e28; border: 1px solid #2e3440; border-radius: 8px; padding: 16px; margin-top: 12px; }
+  .row { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; align-items: center; }
+  label { font-size: 12px; color: #9aa5b1; display: flex; flex-direction: column; gap: 4px; }
+  input, select, button { padding: 8px 10px; border-radius: 6px; border: 1px solid #3b4252; background: #12141a; color: #eceff4; font-size: 14px; }
+  button { background: #5e81ac; border: none; cursor: pointer; font-weight: 600; padding: 8px 16px; }
+  button:hover { background: #6d92be; }
+  .result { background: #0d0f14; border: 1px solid #2e3440; padding: 14px; border-radius: 6px; margin-top: 12px; min-height: 44px; }
+  .tr-text { font-size: 18px; color: #eceff4; line-height: 1.4; white-space: pre-wrap; }
+  .tr-meta { font-size: 12px; color: #81a1c1; margin-top: 8px; }
+  .tr-err { color: #bf616a; font-size: 14px; }
+</style>
+</head>
+<body>
+<h3>Deadlock Chat Decoder — Workers AI + Google AI Studio (Gemma 4) Bridge</h3>
+<p>Protocol: <code>CDX1</code>. Primary: Cloudflare Workers AI (<code>@cf/google/gemma-4-26b-a4b-it</code>). If Cloudflare is slow or unreachable, automatically falls back directly to Google AI Studio (<code>gemma-4-26b-a4b-it</code>).</p>
+<div class="box">
+  <div class="row">
+    <label style="flex:1; min-width:190px;">
+      Worker model
+      <input id="model" value="@cf/google/gemma-4-26b-a4b-it">
+    </label>
+    <label style="width:130px;">
+      Translate to
+      <select id="tl">
+        <option value="en" selected>English (en)</option>
+        <option value="ru">Русский (ru)</option>
+        <option value="uk">Українська (uk)</option>
+        <option value="de">Deutsch (de)</option>
+        <option value="es">Español (es)</option>
+        <option value="fr">Français (fr)</option>
+        <option value="ja">日本語 (ja)</option>
+        <option value="zh-CN">中文 (zh-CN)</option>
+      </select>
+    </label>
+    <label style="width:120px;">
+      CF timeout (ms)
+      <input id="timeoutMs" type="number" value="2500" min="500" max="15000" step="250">
+    </label>
+  </div>
+  <div class="row">
+    <label style="flex:1; min-width:170px;">
+      Google fallback model
+      <input id="googleModel" value="gemma-4-26b-a4b-it">
+    </label>
+    <label style="flex:1; min-width:170px;">
+      Google AI Studio API key (for direct fallback)
+      <input id="googleKey" type="password" placeholder="AIza...">
+    </label>
+    <label style="flex:1; min-width:140px;">
+      Bridge token (optional)
+      <input id="token" type="password" placeholder="Leave empty if not set">
+    </label>
+  </div>
+  <div class="row">
+    <input id="text" placeholder="Введи сообщение (например: го пуш мид)" style="flex:1;">
+    <button id="testBtn">Translate</button>
+  </div>
+  <div class="result" id="out">
+    <div class="tr-meta">Введи текст и нажми Translate (или Enter).</div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var PROTO = "CDX1";
+  var CHUNK_SIZE = 180;
+  var DEFAULT_WORKER_TIMEOUT_MS = 2500;
+  var DEFAULT_GOOGLE_TIMEOUT_MS = 9000;
+  var DEFAULT_GOOGLE_MODEL = "gemma-4-26b-a4b-it";
+  var CF_COOLDOWN_MS = 60000;
+  var pendingReplies = {};
+  var lastHash = "";
+  var cfDownUntil = 0;
+
+  var SYSTEM_PROMPT = [
+    "You are an in-game chat translator for the MOBA shooter Deadlock.",
+    "Translate the player's chat message into the requested target language naturally, concisely, and preserving gaming tone/slang.",
+    "Rules:",
+    "1. Preserve placeholders like X1X, X2X, X3X EXACTLY as-is without modifying, translating, or dropping them.",
+    "2. Keep short universal gaming abbreviations (gg, wp, afk, ult, cd, mid, etc.) natural for gamers in the target language.",
+    '3. Do NOT add explanations, notes, or quotes. Output ONLY valid JSON: {"sl":"<2-letter ISO source language code>","tr":"<translated text>"}.',
+    '4. If the text is already in the target language, return it unchanged in "tr" and set "sl" to that language code.'
+  ].join("\n");
+
+  var SAFETY_SETTINGS = [
+    { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
+    { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
+    { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
+    { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" }
+  ];
+
+  function setTitle(s) {
+    document.title = s;
+  }
+
+  function sendReply(q, payload) {
+    var json = JSON.stringify(payload);
+    var chunks = [];
+    for (var i = 0; i < json.length; i += CHUNK_SIZE) {
+      chunks.push(json.slice(i, i + CHUNK_SIZE));
+    }
+    if (!chunks.length) chunks.push("{}");
+    if (chunks.length > 1) {
+      pendingReplies[q] = chunks;
+      var keys = Object.keys(pendingReplies);
+      if (keys.length > 20) delete pendingReplies[keys[0]];
+    }
+    setTitle(PROTO + "|A|" + q + "|0|" + chunks.length + "|" + chunks[0]);
+  }
+
+  function fetchWithTimeout(url, options, timeoutMs) {
+    var ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    var timer = null;
+    var opts = Object.assign({}, options || {});
+    if (ctrl) {
+      opts.signal = ctrl.signal;
+      timer = setTimeout(function () {
+        try { ctrl.abort(); } catch (e) {}
+      }, timeoutMs);
+    }
+    return fetch(url, opts).finally(function () {
+      if (timer) clearTimeout(timer);
+    });
+  }
+
+  function buildUserPrompt(text, tl, sl) {
+    return (
+      "Target language: " + tl +
+      (sl && sl !== "auto" ? "\nSource language hint: " + sl : "") +
+      "\nMessage:\n" + text
+    );
+  }
+
+  function buildGooglePayload(text, tl, sl, model, useThinkingZero, useSchema) {
+    var genCfg = {
+      temperature: 0.1,
+      maxOutputTokens: 256
+    };
+    if (useSchema) {
+      genCfg.responseMimeType = "application/json";
+      genCfg.responseSchema = {
+        type: "OBJECT",
+        properties: {
+          sl: {
+            type: "STRING",
+            description: "2-letter ISO 639-1 language code of the original message (not the target language)"
+          },
+          tr: {
+            type: "STRING",
+            description: "Natural translation of the message in the target language"
+          }
+        },
+        required: ["sl", "tr"]
+      };
+    }
+    if (useThinkingZero) {
+      if (model.indexOf("2.5") >= 0) {
+        genCfg.thinkingConfig = { thinkingBudget: 0 };
+      } else if (model.indexOf("3.") >= 0 || model.indexOf("gemma-4") >= 0) {
+        genCfg.thinkingConfig = { thinkingLevel: "minimal" };
+      }
+    }
+    return {
+      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+      contents: [{ role: "user", parts: [{ text: buildUserPrompt(text, tl, sl) }] }],
+      generationConfig: genCfg,
+      safetySettings: SAFETY_SETTINGS
+    };
+  }
+
+  function extractGoogleText(data) {
+    var cand = data && data.candidates && data.candidates[0];
+    var parts = cand && cand.content && cand.content.parts;
+    if (!parts || !parts.length) return "";
+    for (var i = parts.length - 1; i >= 0; i--) {
+      if (parts[i] && !parts[i].thought && typeof parts[i].text === "string") {
+        return parts[i].text;
+      }
+    }
+    return parts[parts.length - 1] && typeof parts[parts.length - 1].text === "string"
+      ? parts[parts.length - 1].text
+      : "";
+  }
+
+  function parseTranslation(content, text, sl, providerName) {
+    var raw = String(content || "").trim()
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
+    if (!raw) return { ok: false, err: "empty_response" };
+    try {
+      var parsed = JSON.parse(raw);
+      return {
+        ok: true,
+        tr: String(parsed.tr != null ? parsed.tr : text).trim(),
+        sl: String(parsed.sl != null ? parsed.sl : (sl || "")).toLowerCase(),
+        pv: providerName
+      };
+    } catch (e) {
+      return {
+        ok: true,
+        tr: raw.replace(/^["']|["']$/g, ""),
+        sl: String(sl || "").toLowerCase(),
+        pv: providerName
+      };
+    }
+  }
+
+  async function translateViaGoogleDirect(text, tl, sl, googleKey, googleModel) {
+    var model = (googleModel || DEFAULT_GOOGLE_MODEL).trim();
+    var url = "https://generativelanguage.googleapis.com/v1beta/models/" +
+      encodeURIComponent(model) + ":generateContent?key=" + encodeURIComponent(googleKey);
+    var t0 = Date.now();
+
+    var resp = await fetchWithTimeout(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(buildGooglePayload(text, tl, sl, model, true, true))
+    }, DEFAULT_GOOGLE_TIMEOUT_MS);
+
+    if (resp.status === 400) {
+      var errText = await resp.text();
+      var badThinking = errText.indexOf("thinkingConfig") >= 0 || errText.indexOf("thinkingLevel") >= 0;
+      var badSchema = errText.indexOf("responseSchema") >= 0 || errText.indexOf("responseMimeType") >= 0;
+      if (badThinking || badSchema) {
+        resp = await fetchWithTimeout(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(buildGooglePayload(text, tl, sl, model, !badThinking, !badSchema))
+        }, DEFAULT_GOOGLE_TIMEOUT_MS);
+      } else {
+        return { ok: false, err: "google_400", gms: Date.now() - t0 };
+      }
+    }
+
+    if (!resp.ok) {
+      return { ok: false, err: "google_http_" + resp.status, gms: Date.now() - t0 };
+    }
+
+    var data = await resp.json();
+    var res = parseTranslation(extractGoogleText(data), text, sl, "google:" + model);
+    res.gms = Date.now() - t0;
+    return res;
+  }
+
+  function resolveWorkerEndpoint(workerUrl) {
+    if (workerUrl) {
+      return String(workerUrl).replace(/\/+$/, "") + "/api/translate";
+    }
+    if (location.hostname && location.hostname.indexOf(".workers.dev") >= 0) {
+      return "/api/translate";
+    }
+    return "";
+  }
+
+  async function translateViaWorker(text, tl, sl, model, token, workerUrl, timeoutMs) {
+    var endpoint = resolveWorkerEndpoint(workerUrl);
+    if (!endpoint) return { ok: false, err: "no_worker_url", network: true };
+
+    var headers = { "Content-Type": "application/json" };
+    if (token) headers["X-Bridge-Token"] = token;
+
+    try {
+      var resp = await fetchWithTimeout(endpoint, {
+        method: "POST",
+        headers: headers,
+        body: JSON.stringify({ t: text, tl: tl || "en", sl: sl || "auto", m: model || "" })
+      }, timeoutMs);
+
+      try {
+        var json = await resp.json();
+        if (resp.status >= 500) json.network = true;
+        return json;
+      } catch (e) {
+        return { ok: false, err: "http_" + resp.status, network: true };
+      }
+    } catch (e) {
+      var aborted = e && e.name === "AbortError";
+      return { ok: false, err: aborted ? "cf_timeout" : "cf_network", network: true };
+    }
+  }
+
+  async function translateWithFallback(opts) {
+    var text = opts.t;
+    var tl = opts.tl || "en";
+    var sl = opts.sl || "auto";
+    var model = opts.m || "";
+    var token = opts.tk || "";
+    var googleKey = opts.gk || "";
+    var googleModel = opts.gm || DEFAULT_GOOGLE_MODEL;
+    var workerUrl = opts.wu || "";
+    var timeoutMs = Number(opts.wt) > 0 ? Number(opts.wt) : DEFAULT_WORKER_TIMEOUT_MS;
+    var nowMs = Date.now();
+
+    var skipCf = Boolean(googleKey) && nowMs < cfDownUntil;
+    var cfRes = null;
+
+    if (!skipCf) {
+      cfRes = await translateViaWorker(text, tl, sl, model, token, workerUrl, timeoutMs);
+      if (cfRes && cfRes.ok) {
+        cfDownUntil = 0;
+        return cfRes;
+      }
+      if (cfRes && cfRes.network && googleKey) {
+        cfDownUntil = Date.now() + CF_COOLDOWN_MS;
+      }
+    }
+
+    if (googleKey) {
+      try {
+        var gRes = await translateViaGoogleDirect(text, tl, sl, googleKey, googleModel);
+        if (gRes && gRes.ok) return gRes;
+        return gRes || cfRes || { ok: false, err: "google_failed" };
+      } catch (e) {
+        return { ok: false, err: "google_" + String(e && e.name ? e.name : "err").slice(0, 40) };
+      }
+    }
+
+    return cfRes || { ok: false, err: "no_provider" };
+  }
+
+  async function handleHash() {
+    var h = location.hash || "";
+    if (!h || h === "#" || h === lastHash) return;
+    lastHash = h;
+
+    var msg;
+    try {
+      msg = JSON.parse(decodeURIComponent(h.slice(1)));
+    } catch (e) {
+      return;
+    }
+    if (!msg || !msg.op) return;
+    if (msg.op === "log") return;
+
+    if (msg.op === "p") {
+      var chunks = pendingReplies[msg.r];
+      if (!chunks || msg.i >= chunks.length) {
+        sendReply(msg.q, { ok: false, err: "chunk_missing" });
+        return;
+      }
+      setTitle(PROTO + "|A|" + msg.q + "|" + msg.i + "|" + chunks.length + "|" + chunks[msg.i]);
+      if (msg.i + 1 >= chunks.length) delete pendingReplies[msg.r];
+      return;
+    }
+
+    if (msg.op === "t") {
+      try {
+        var res = await translateWithFallback(msg);
+        sendReply(msg.q, res);
+      } catch (e) {
+        sendReply(msg.q, { ok: false, err: String(e && e.message ? e.message : e).slice(0, 120) });
+      }
+    }
+  }
+
+  window.addEventListener("hashchange", handleHash);
+  setTitle(PROTO + "|R");
+  if (location.hash && location.hash.length > 1) handleHash();
+
+  async function runTest() {
+    var out = document.getElementById("out");
+    var textVal = document.getElementById("text").value.trim();
+    var tlVal = document.getElementById("tl").value || "en";
+    if (!textVal) return;
+
+    out.innerHTML = '<div class="tr-meta">Перевожу...</div>';
+    var t0 = performance.now();
+    cfDownUntil = 0;
+    var res = await translateWithFallback({
+      t: textVal,
+      tl: tlVal,
+      sl: "auto",
+      m: document.getElementById("model").value.trim(),
+      tk: document.getElementById("token").value.trim(),
+      gk: document.getElementById("googleKey").value.trim(),
+      gm: document.getElementById("googleModel").value.trim(),
+      wt: Number(document.getElementById("timeoutMs").value) || DEFAULT_WORKER_TIMEOUT_MS
+    });
+    var ms = Math.round(performance.now() - t0);
+
+    out.textContent = "";
+    if (res && res.ok) {
+      var trEl = document.createElement("div");
+      trEl.className = "tr-text";
+      trEl.textContent = res.tr;
+      var metaEl = document.createElement("div");
+      metaEl.className = "tr-meta";
+      var gPart = typeof res.gms === "number" ? " (API: " + res.gms + " ms)" : "";
+      metaEl.textContent = (res.sl || "?").toUpperCase() + " → " + tlVal.toUpperCase() + "  ·  " + (res.pv || "") + "  ·  " + ms + " ms" + gPart;
+      out.appendChild(trEl);
+      out.appendChild(metaEl);
+    } else {
+      var errEl = document.createElement("div");
+      errEl.className = "tr-err";
+      errEl.textContent = "Ошибка: " + (res && res.err ? res.err : "unknown_error") + " (" + ms + " ms)";
+      out.appendChild(errEl);
+    }
+  }
+
+  var btn = document.getElementById("testBtn");
+  var input = document.getElementById("text");
+  if (btn) btn.addEventListener("click", runTest);
+  if (input) input.addEventListener("keydown", function (e) { if (e.key === "Enter") runTest(); });
+})();
+</script>
+</body>
+</html>
