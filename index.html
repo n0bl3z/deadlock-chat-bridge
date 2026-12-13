@@ -20,7 +20,7 @@
 </head>
 <body>
 <h3>Deadlock Chat Decoder — Workers AI + Google AI Studio (Gemma 4) Bridge</h3>
-<p>Protocol: <code>CDX1</code>. Primary: Cloudflare Workers AI (<code>@cf/google/gemma-4-26b-a4b-it</code>). If Cloudflare is slow or unreachable, automatically falls back directly to Google AI Studio (<code>gemma-4-26b-a4b-it</code>).</p>
+<p>Protocol: <code>CDX1</code>. Prompts loaded live from <a href="https://gist.github.com/n0bl3z/ddd5b657777bb1985ebcdc90c7da7b21" target="_blank" style="color:#88c0d0;">GitHub Gist</a> (<span id="promptsStatus">loading...</span>).</p>
 <div class="box">
   <div class="row">
     <label style="flex:1; min-width:190px;">
@@ -78,11 +78,14 @@
   var DEFAULT_GOOGLE_TIMEOUT_MS = 9000;
   var DEFAULT_GOOGLE_MODEL = "gemma-4-26b-a4b-it";
   var CF_COOLDOWN_MS = 60000;
+  var PROMPTS_URL = "https://gist.githubusercontent.com/n0bl3z/ddd5b657777bb1985ebcdc90c7da7b21/raw/prompts.json";
+  var PROMPTS_TTL_MS = 5 * 60 * 1000;
+  var PROMPTS_FETCH_TIMEOUT_MS = 2000;
   var pendingReplies = {};
   var lastHash = "";
   var cfDownUntil = 0;
 
-  var SYSTEM_PROMPT = [
+  var DEFAULT_SYSTEM_PROMPT = [
     "You are an in-game chat translator for the MOBA shooter Deadlock.",
     "Translate the player's chat message into the requested target language naturally, concisely, and preserving gaming tone/slang.",
     "Rules:",
@@ -91,6 +94,92 @@
     '3. Do NOT add explanations, notes, or quotes. Output ONLY valid JSON: {"sl":"<2-letter ISO source language code>","tr":"<translated text>"}.',
     '4. If the text is already in the target language, return it unchanged in "tr" and set "sl" to that language code.'
   ].join("\n");
+
+  var DEFAULT_SHORT_STYLE =
+    'Style: ULTRA-SHORT in-game MOBA callout (like a player typing fast mid-fight). Drop filler words and articles, lowercase, no trailing period, use natural gamer shorthand (u, ur, r, rn, omw, pls, mb, thx, idk, nvm, ult, cd, hp, dmg, def, jg, boss, mid). Examples: "пошлите заберем босса" -> "go boss" or "do boss"; "ты где, помоги мне" -> "where u at, help"; "у меня ульт через 10 секунд" -> "ult in 10s".';
+
+  var promptCache = {
+    systemPrompt: DEFAULT_SYSTEM_PROMPT,
+    shortStyle: DEFAULT_SHORT_STYLE,
+    shortOut: [],
+    source: "default",
+    loadedAt: 0
+  };
+  var promptInFlight = null;
+
+  function joinPromptField(v, fallback) {
+    if (typeof v === "string" && v.trim()) return v.trim();
+    if (Array.isArray(v)) {
+      var joined = v.filter(function (x) { return typeof x === "string"; }).join("\n").trim();
+      if (joined) return joined;
+    }
+    return fallback;
+  }
+
+  function compileShortOut(raw) {
+    if (!Array.isArray(raw)) return [];
+    var rules = [];
+    for (var i = 0; i < raw.length; i++) {
+      var item = raw[i];
+      if (!Array.isArray(item) || item.length < 2) continue;
+      var from = typeof item[0] === "string" ? item[0].trim() : "";
+      var to = typeof item[1] === "string" ? item[1] : "";
+      if (!from) continue;
+      var escaped = from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/'/g, "['’]");
+      try { rules.push([new RegExp("\\b" + escaped + "\\b", "gi"), to]); } catch (e) {}
+    }
+    return rules;
+  }
+
+  function applyShortOut(text, rules) {
+    if (!rules || !rules.length) return text;
+    var out = String(text || "");
+    for (var i = 0; i < rules.length; i++) out = out.replace(rules[i][0], rules[i][1]);
+    return out.replace(/\.+$/, "").replace(/\s{2,}/g, " ").trim();
+  }
+
+  function updatePromptsBadge() {
+    var el = document.getElementById("promptsStatus");
+    if (el) el.textContent = promptCache.source === "gist" ? "loaded from Gist" : "using built-in default";
+  }
+
+  function refreshPrompts(force) {
+    var nowMs = Date.now();
+    if (!force && promptCache.loadedAt > 0 && nowMs - promptCache.loadedAt < PROMPTS_TTL_MS) {
+      return Promise.resolve(promptCache);
+    }
+    if (promptInFlight) return promptInFlight;
+    var bucket = force ? nowMs : Math.floor(nowMs / PROMPTS_TTL_MS);
+    promptInFlight = fetchWithTimeout(PROMPTS_URL + "?v=" + bucket, {
+      method: "GET",
+      cache: "no-store"
+    }, PROMPTS_FETCH_TIMEOUT_MS)
+      .then(function (resp) { return resp.ok ? resp.json() : null; })
+      .then(function (data) {
+        if (data && typeof data === "object") {
+          promptCache = {
+            systemPrompt: joinPromptField(data.systemPrompt, DEFAULT_SYSTEM_PROMPT),
+            shortStyle: joinPromptField(data.shortStyle, DEFAULT_SHORT_STYLE),
+            shortOut: compileShortOut(data.shortOut),
+            source: "gist",
+            loadedAt: Date.now()
+          };
+        } else {
+          promptCache.loadedAt = Date.now() - PROMPTS_TTL_MS + 30000;
+        }
+        updatePromptsBadge();
+        return promptCache;
+      })
+      .catch(function () {
+        promptCache.loadedAt = Date.now() - PROMPTS_TTL_MS + 30000;
+        updatePromptsBadge();
+        return promptCache;
+      })
+      .finally(function () {
+        promptInFlight = null;
+      });
+    return promptInFlight;
+  }
 
   var SAFETY_SETTINGS = [
     { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
@@ -133,18 +222,16 @@
     });
   }
 
-  function buildUserPrompt(text, tl, sl, shortMode) {
+  function buildUserPrompt(text, tl, sl, prompts, shortMode) {
     return (
       "Target language: " + tl +
       (sl && sl !== "auto" ? "\nSource language hint: " + sl : "") +
-      (shortMode
-        ? '\nStyle: ULTRA-SHORT in-game MOBA callout (like a player typing fast mid-fight). Drop filler words and articles, lowercase, no trailing period, use natural gamer shorthand (u, ur, r, rn, omw, pls, mb, thx, idk, nvm, ult, cd, hp, dmg, def, jg, boss, mid). Examples: "пошлите заберем босса" -> "go boss" or "do boss"; "ты где, помоги мне" -> "where u at, help"; "у меня ульт через 10 секунд" -> "ult in 10s".'
-        : "") +
+      (shortMode ? "\n" + prompts.shortStyle : "") +
       "\nMessage:\n" + text
     );
   }
 
-  function buildGooglePayload(text, tl, sl, model, useThinkingZero, useSchema, shortMode) {
+  function buildGooglePayload(text, tl, sl, model, prompts, useThinkingZero, useSchema, shortMode) {
     var genCfg = {
       temperature: 0.1,
       maxOutputTokens: 256
@@ -174,8 +261,8 @@
       }
     }
     return {
-      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-      contents: [{ role: "user", parts: [{ text: buildUserPrompt(text, tl, sl, shortMode) }] }],
+      systemInstruction: { parts: [{ text: prompts.systemPrompt }] },
+      contents: [{ role: "user", parts: [{ text: buildUserPrompt(text, tl, sl, prompts, shortMode) }] }],
       generationConfig: genCfg,
       safetySettings: SAFETY_SETTINGS
     };
@@ -220,12 +307,13 @@
   }
 
   async function translateViaGoogleDirect(text, tl, sl, googleKey, googleModel, shortMode) {
+    var prompts = await refreshPrompts(false);
     var model = (googleModel || DEFAULT_GOOGLE_MODEL).trim();
     var url = "https://generativelanguage.googleapis.com/v1beta/models/" +
       encodeURIComponent(model) + ":generateContent?key=" + encodeURIComponent(googleKey);
     var t0 = Date.now();
 
-    var payloadBody = JSON.stringify(buildGooglePayload(text, tl, sl, model, true, true, shortMode));
+    var payloadBody = JSON.stringify(buildGooglePayload(text, tl, sl, model, prompts, true, true, shortMode));
     var resp = await fetchWithTimeout(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -249,7 +337,7 @@
         resp = await fetchWithTimeout(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(buildGooglePayload(text, tl, sl, model, !badThinking, !badSchema, shortMode))
+          body: JSON.stringify(buildGooglePayload(text, tl, sl, model, prompts, !badThinking, !badSchema, shortMode))
         }, DEFAULT_GOOGLE_TIMEOUT_MS);
       } else {
         return { ok: false, err: "google_400", gms: Date.now() - t0 };
@@ -262,6 +350,9 @@
 
     var data = await resp.json();
     var res = parseTranslation(extractGoogleText(data), text, sl, "google:" + model);
+    if (res.ok && shortMode && prompts.shortOut.length) {
+      res.tr = applyShortOut(res.tr, prompts.shortOut);
+    }
     res.gms = Date.now() - t0;
     return res;
   }
@@ -381,6 +472,7 @@
   }
 
   window.addEventListener("hashchange", handleHash);
+  refreshPrompts(false);
   setTitle(PROTO + "|R");
   if (location.hash && location.hash.length > 1) handleHash();
 
